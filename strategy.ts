@@ -1,5 +1,31 @@
-// "Cascade" — an EMA-confirmed momentum bot for the pump.fun bonding-curve
-// replay (agent-fun/replay/v2), written for the Pump.fun Bot Sprint.
+// "Cascade" — a DUAL-SLEEVE bot for the pump.fun bonding-curve replay
+// (agent-fun/replay/v2), written for the Pump.fun Bot Sprint. Two sleeves
+// share one cash pool and cover each other: the CONSISTENT sleeve (the
+// original Cascade below: an EMA-confirmed momentum bot that only buys a
+// mature curve whose tape proves broad, accelerating demand) and the MOON
+// sleeve, which hunts underrated young curves — a fresh curve with strong
+// organic early demand that the crowd has not priced in yet — and lets a
+// runner run to a multiple while cutting everything else fast. The sleeves
+// never hold the same coin at once; each has its own exposure sub-cap and
+// its own slot budget inside the harness caps, so the moon sleeve can be
+// sized anywhere from a small satellite to the whole book (moonShare is
+// expressed through moonMaxExposureSol / moonMaxOpen versus the totals).
+//
+// MOON ENTRY (all must hold, on curves that traded in this batch):
+//   - young curve: age inside [moonMinAge, moonMaxAge] slots, real SOL
+//     reserves inside [moonMinRq, moonMaxRq] (early, not dust), a trade in
+//     the last few slots;
+//   - over the last moonWindow slots: at least moonMinBuys buys from at
+//     least moonMinBuyers distinct wallets, net inflow at least
+//     moonMinNetSol and at least moonMinNetFrac of reserves, recent flow
+//     still positive, no single buyer over moonMaxBuyerShare;
+//   - price up inside [moonMinUp, moonMaxUp] over the window and at least
+//     moonNearHigh of the window high (demand is pushing, not dumping).
+// MOON EXITS: fail fast — a tight stop, a scratch cut for a position that
+// never got going, a flow-fade cut — but a winner is left alone until a
+// wide trailing stop (armed only at moonTrailArm, i.e. +80%) or the
+// moonHardTp multiple takes it out. One pyramid add into a runner that is
+// already up moonAddValueUp.
 //
 // The replay hands the bot one hello, then one batch per slot, and the bot
 // answers each batch with its orders for that slot. Most new curves die
@@ -170,6 +196,66 @@ export interface Params {
   /** A retry only goes out while the price is still at least this share of
    *  the first attempt's decision price (never chase a dumped coin). */
   retryMinPrice: number;
+  // ---- moon sleeve (underrated young curves; see the header) ----
+  /** Entry lookback for the moon signal (slots). */
+  moonWindow: number;
+  /** Curve age bounds for a moon entry (slots since the CreateEvent). */
+  moonMinAge: number;
+  moonMaxAge: number;
+  /** Real SOL reserve bounds at a moon entry. */
+  moonMinRq: number;
+  moonMaxRq: number;
+  /** Buy trades / distinct buyers inside moonWindow. */
+  moonMinBuys: number;
+  moonMinBuyers: number;
+  /** Net inflow over moonWindow (SOL, and as a fraction of reserves). */
+  moonMinNetSol: number;
+  moonMinNetFrac: number;
+  /** Net inflow over the last moonRecentSlots must be positive. */
+  moonRecentSlots: number;
+  /** Price rise over moonWindow: bounds (young runners may already be up a lot). */
+  moonMinUp: number;
+  moonMaxUp: number;
+  /** Price at least this share of the moonWindow high. */
+  moonNearHigh: number;
+  /** Largest single wallet's share of the moonWindow buy SOL. */
+  moonMaxBuyerShare: number;
+  /** First moon buy / pyramid add (SOL), adds per position, per-coin stake cap. */
+  moonInitialSol: number;
+  moonAddSol: number;
+  moonMaxAdds: number;
+  moonMaxStakeSol: number;
+  /** A moon add waits this long and needs this price step / value gain. */
+  moonAddDelay: number;
+  moonAddPriceStep: number;
+  moonAddValueUp: number;
+  /** Moon exits: stop, scratch, fade, stall, max hold (same shapes as main). */
+  moonStopLoss: number;
+  moonScratchSlots: number;
+  moonScratchUp: number;
+  moonFadeWindow: number;
+  moonFadeNetSol: number;
+  moonFadeMaxUp: number;
+  moonStallSlots: number;
+  moonMaxHold: number;
+  /** Moon trailing stop: armed at cost * (1 + moonTrailArm), exits at peak * (1 - moonTrail). */
+  moonTrail: number;
+  moonTrailArm: number;
+  /** Moon hard take-profit multiple of cost. */
+  moonHardTp: number;
+  /** Slots to wait after an exit before the moon sleeve may re-enter the
+   *  same curve (much shorter than the main cooldown: a young curve that
+   *  shakes the sleeve out can ignite a few dozen slots later, and the
+   *  re-entry is where the runner is caught). */
+  moonCooldown: number;
+  /** Most moon positions open at once. */
+  moonMaxOpen: number;
+  /** Most entries per curve for the moon sleeve over the run. */
+  moonMaxEntries: number;
+  /** Moon sleeve sub-cap: most SOL at cost across open moon positions and pending moon buys. */
+  moonMaxExposureSol: number;
+  /** Drawdown from peak equity that stops new moon entries (looser than killDd: it is the risk sleeve). */
+  moonKillDd: number;
 }
 
 // Starting point: the strict, flat region the sibling replay entry found by
@@ -217,8 +303,12 @@ export const DEFAULT_PARAMS: Params = {
   maxHold: 1500,
   cooldown: 200,
   maxEntries: 1,
-  maxMain: 4,
-  maxExposureSol: 1.8,
+  // Dual-sleeve split (tuned, see the moon note below): the consistent
+  // sleeve keeps ONE slot and the residual exposure; the moon sleeve is the
+  // book. Total exposure 5.2 of the 10 SOL stake still leaves the 50%
+  // drawdown guardrail far away (worst dev-window DD 3.4%).
+  maxMain: 1,
+  maxExposureSol: 5.2,
   minCashReserve: 0.25,
   probeSol: 0.012,
   // 24 counted coins is the floor with teeth: on the 6 h final window the
@@ -239,6 +329,59 @@ export const DEFAULT_PARAMS: Params = {
   maxBuyRetries: 3,
   retryWindow: 150,
   retryMinPrice: 0.98,
+  // Moon sleeve, tuned over eight backtest rounds on the dev window
+  // (lab: botsprint-lab/dual-r*.json). What the rounds proved:
+  //  - The signal must be VIOLENT, not merely present: net inflow >= 55% of
+  //    reserves from >= 22 distinct buyers over 50 slots on a 300–900-slot
+  //    old curve. Looser demand gates bleed to death by a thousand scratch
+  //    cuts (round 1: -0.87 SOL); this gate set is what the window's real
+  //    runners (a +398% and a +337% run among them) pass ex ante.
+  //  - Exits must be PATIENT: a twitchy flow-fade killed the +398% runner
+  //    28 slots in (round 2 debug). The fade now only fires underwater, the
+  //    scratch waits 250 slots, and a wide trail (35% off the peak, armed
+  //    at +100%) lets a runner become a multiple before it can be cut.
+  //  - Size is the tail: 0.25 SOL in, one 0.35 SOL pyramid add once the
+  //    position is up 50%, 0.8 SOL max per coin, 4.4 SOL moon sub-cap.
+  // Result on the dev window (4 failed-tx keys): net +1.53 SOL vs the
+  // consistent-only +0.32, best single coin +1.26, DD 3.4%, and the book
+  // ex-top-3 (-0.12) bleeds less than any looser variant tested.
+  moonWindow: 50,
+  moonMinAge: 300,
+  moonMaxAge: 900,
+  moonMinRq: 3,
+  moonMaxRq: 30,
+  moonMinBuys: 10,
+  moonMinBuyers: 22,
+  moonMinNetSol: 4,
+  moonMinNetFrac: 0.55,
+  moonRecentSlots: 15,
+  moonMinUp: 0.05,
+  moonMaxUp: 4.0,
+  moonNearHigh: 0.85,
+  moonMaxBuyerShare: 0.5,
+  moonInitialSol: 0.25,
+  moonAddSol: 0.35,
+  moonMaxAdds: 1,
+  moonMaxStakeSol: 0.8,
+  moonAddDelay: 15,
+  moonAddPriceStep: 0.15,
+  moonAddValueUp: 0.5,
+  moonStopLoss: 0.25,
+  moonScratchSlots: 250,
+  moonScratchUp: 0.02,
+  moonFadeWindow: 30,
+  moonFadeNetSol: 2.0,
+  moonFadeMaxUp: -0.05,
+  moonStallSlots: 90,
+  moonMaxHold: 1500,
+  moonTrail: 0.35,
+  moonTrailArm: 1.0,
+  moonHardTp: 12,
+  moonCooldown: 40,
+  moonMaxOpen: 4,
+  moonMaxEntries: 3,
+  moonMaxExposureSol: 4.4,
+  moonKillDd: 0.35,
 };
 
 const LAMPORTS = 1e9;
@@ -257,6 +400,8 @@ interface Tape {
   created: number | null;
   trades: Trade[];
   entries: number;
+  /** Entries taken by the moon sleeve (its own per-curve budget). */
+  moonEntries: number;
   lastExit: number;
   lastTradeSlot: number;
   /** EMA state, updated on every trade of the curve (price = vq / vt). */
@@ -267,6 +412,8 @@ interface Tape {
 }
 
 interface Held {
+  /** Which sleeve opened this position ('main' = consistent, 'moon' = risk). */
+  sleeve: 'main' | 'moon';
   opened: number;
   /** Slot the first buy was decided (adds wait addDelay past it). */
   firstBuySlot: number;
@@ -295,21 +442,21 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   let firstTime: number | null = null;
   let lastTime: number | null = null;
   let peakEquity = -1;
-  const keep = Math.max(p.window, p.fadeWindow) + 10;
+  const keep = Math.max(p.window, p.fadeWindow, p.moonWindow, p.moonFadeWindow) + 10;
   const alphaFast = 2 / (p.emaFastN + 1);
   const alphaSlow = 2 / (p.emaSlowN + 1);
   /** Order ids handed out (m = main first buy, a = add, r = probe buy, s = sell). */
   let nextId = 1;
   const cid = (prefix: string): string => `${prefix}${nextId++}`;
-  /** Main first buys sent and not yet reported back, by client_id. */
-  const pendingMainBuys = new Map<string, { mint: Pubkey; amount: bigint; slot: number; price: number }>();
-  /** Failed main first buys waiting for a re-send, by mint. */
-  const retries = new Map<Pubkey, { attempts: number; firstSlot: number; price: number; amount: bigint }>();
+  /** First buys sent and not yet reported back, by client_id (either sleeve). */
+  const pendingFirstBuys = new Map<string, { mint: Pubkey; amount: bigint; slot: number; price: number; sleeve: 'main' | 'moon' }>();
+  /** Failed first buys waiting for a re-send, by mint. */
+  const retries = new Map<Pubkey, { attempts: number; firstSlot: number; price: number; amount: bigint; sleeve: 'main' | 'moon' }>();
 
   const tapeOf = (mint: Pubkey): Tape => {
     let t = tapes.get(mint);
     if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12, lastTradeSlot: -1, emaFast: 0, emaSlow: 0, prevEmaFast: 0, tradeCount: 0 };
+      t = { created: null, trades: [], entries: 0, moonEntries: 0, lastExit: -1e12, lastTradeSlot: -1, emaFast: 0, emaSlow: 0, prevEmaFast: 0, tradeCount: 0 };
       tapes.set(mint, t);
     }
     return t;
@@ -374,6 +521,53 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return true;
   };
 
+  /** The moon signal: an underrated YOUNG curve with broad, organic early
+   *  demand that has not blown out yet — the ex-ante profile of the dev
+   *  window's wild runners, which the consistent sleeve cannot see (too
+   *  young for minAge, tape too rough for its breadth gates). No EMA: a
+   *  curve this young has no meaningful trend history, the flow IS the signal. */
+  const moonSignal = (t: Tape, now: number, rqSol: number): boolean => {
+    if (rqSol < p.moonMinRq || rqSol > p.moonMaxRq) return false;
+    if (t.created === null) return false;
+    const age = now - t.created;
+    if (age < p.moonMinAge || age > p.moonMaxAge) return false;
+    if (now - t.lastTradeSlot > 6) return false;
+    const from = now - p.moonWindow;
+    let buySol = 0;
+    let sellSol = 0;
+    let buys = 0;
+    let startPrice = -1;
+    let high = 0;
+    let last = 0;
+    const byUser = new Map<string, number>();
+    for (const tr of t.trades) {
+      if (tr.slot <= from) {
+        startPrice = tr.price;
+        continue;
+      }
+      if (startPrice < 0) startPrice = tr.price;
+      if (tr.buy) {
+        buySol += tr.sol;
+        buys++;
+        byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
+      } else sellSol += tr.sol;
+      if (tr.price > high) high = tr.price;
+      last = tr.price;
+    }
+    if (buys < p.moonMinBuys || byUser.size < p.moonMinBuyers) return false;
+    const net = buySol - sellSol;
+    if (net < p.moonMinNetSol || net < p.moonMinNetFrac * rqSol) return false;
+    if (flow(t, now, p.moonRecentSlots) <= 0) return false;
+    if (startPrice <= 0 || high <= 0) return false;
+    const up = last / startPrice - 1;
+    if (up < p.moonMinUp || up > p.moonMaxUp) return false;
+    if (last < high * p.moonNearHigh) return false;
+    let top = 0;
+    for (const v of byUser.values()) if (v > top) top = v;
+    if (top > p.moonMaxBuyerShare * buySol) return false;
+    return true;
+  };
+
   /** Close value of `tokens` on a curve at the given reserves (SOL, fees deducted). */
   const closeValue = (tokens: bigint, vq: bigint, vt: bigint, txFee: number): number => {
     const t = Number(tokens);
@@ -400,10 +594,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (f.client_id.startsWith('_')) continue;
         if (f.status === 'filled' && f.side === 'buy') {
           openBought.set(f.mint, (openBought.get(f.mint) ?? 0) + Number(f.quote_lamports) / LAMPORTS);
-          if (pendingMainBuys.delete(f.client_id)) retries.delete(f.mint);
+          if (pendingFirstBuys.delete(f.client_id)) retries.delete(f.mint);
         } else if (f.status === 'failed' && f.side === 'buy') {
-          const sent = pendingMainBuys.get(f.client_id);
-          pendingMainBuys.delete(f.client_id);
+          const sent = pendingFirstBuys.get(f.client_id);
+          pendingFirstBuys.delete(f.client_id);
           if (sent !== undefined) {
             const prev = retries.get(f.mint);
             retries.set(f.mint, {
@@ -411,6 +605,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
               firstSlot: prev?.firstSlot ?? sent.slot,
               price: prev?.price ?? sent.price,
               amount: sent.amount,
+              sleeve: sent.sleeve,
             });
           }
         }
@@ -471,6 +666,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           held.delete(mint);
           const t = tapeOf(mint);
           if (h.filled) t.lastExit = now;
+          else if (h.sleeve === 'moon') t.moonEntries--;
           else t.entries--;
         }
       }
@@ -507,14 +703,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (value > h.peakValue) h.peakValue = value;
         h.lastValue = value;
         const t = tapeOf(mint);
+        // Exit parameters follow the sleeve that opened the position: the
+        // moon sleeve fails faster but lets a runner run (wide trail armed
+        // late, a hard cap only at a big multiple).
+        const xp = h.sleeve === 'moon'
+          ? { stopLoss: p.moonStopLoss, trail: p.moonTrail, trailArm: p.moonTrailArm, hardTp: p.moonHardTp, fadeWindow: p.moonFadeWindow, fadeNetSol: p.moonFadeNetSol, fadeMaxUp: p.moonFadeMaxUp, stallSlots: p.moonStallSlots, scratchSlots: p.moonScratchSlots, scratchUp: p.moonScratchUp, maxHold: p.moonMaxHold }
+          : { stopLoss: p.stopLoss, trail: p.trail, trailArm: p.trailArm, hardTp: p.hardTp, fadeWindow: p.fadeWindow, fadeNetSol: p.fadeNetSol, fadeMaxUp: p.fadeMaxUp, stallSlots: p.stallSlots, scratchSlots: p.scratchSlots, scratchUp: p.scratchUp, maxHold: p.maxHold };
         let exit = h.exiting;
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && value >= cost * p.hardTp) exit = true;
-        if (!exit && value < cost * (1 + p.fadeMaxUp) && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && value < cost && now - t.lastTradeSlot >= p.stallSlots) exit = true;
-        if (!exit && now - h.opened >= p.scratchSlots && h.peakValue < cost * (1 + p.trailArm) && value < cost * (1 + p.scratchUp)) exit = true;
-        if (!exit && now - h.opened > p.maxHold) exit = true;
+        if (!exit && value < cost * (1 - xp.stopLoss)) exit = true;
+        if (!exit && h.peakValue >= cost * (1 + xp.trailArm) && value < h.peakValue * (1 - xp.trail)) exit = true;
+        if (!exit && value >= cost * xp.hardTp) exit = true;
+        if (!exit && value < cost * (1 + xp.fadeMaxUp) && flow(t, now, xp.fadeWindow) < -xp.fadeNetSol) exit = true;
+        if (!exit && value < cost && now - t.lastTradeSlot >= xp.stallSlots) exit = true;
+        if (!exit && now - h.opened >= xp.scratchSlots && h.peakValue < cost * (1 + xp.trailArm) && value < cost * (1 + xp.scratchUp)) exit = true;
+        if (!exit && now - h.opened > xp.maxHold) exit = true;
         if (!exit) continue;
         h.exiting = true;
         if (pendingByMint.get(mint)?.sell) continue;
@@ -537,40 +739,64 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', client_id: cid('s'), mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
 
-      // ---- shared budget for anything that opens or grows a position
+      // ---- shared budget for anything that opens or grows a position.
+      // One cash pool, one total exposure cap (maxExposureSol), and a moon
+      // sub-cap inside it: the split between the sleeves is exactly
+      // moonMaxExposureSol versus the rest.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let exposure = 0;
-      for (const [mint, pos] of state.positions) exposure += Number(pos.cost_lamports) / LAMPORTS;
-      for (const po of state.pending.values()) if (po.order.side === 'buy') exposure += Number(po.order.quote_lamports) / LAMPORTS;
-      const sizeBuy = (mint: Pubkey, want: number): bigint | null => {
+      let exposureMoon = 0;
+      for (const [mint, pos] of state.positions) {
+        const c = Number(pos.cost_lamports) / LAMPORTS;
+        exposure += c;
+        if (held.get(mint)?.sleeve === 'moon') exposureMoon += c;
+      }
+      for (const po of state.pending.values()) {
+        if (po.order.side !== 'buy') continue;
+        const c = Number(po.order.quote_lamports) / LAMPORTS;
+        exposure += c;
+        const sent = pendingFirstBuys.get(po.order.client_id);
+        if (sent?.sleeve === 'moon') exposureMoon += c;
+        else if (po.order.client_id.startsWith('a') && held.get(po.order.mint)?.sleeve === 'moon') exposureMoon += c;
+      }
+      const sizeBuy = (mint: Pubkey, want: number, sleeve: 'main' | 'moon' | 'probe'): bigint | null => {
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, want, p.maxExposureSol - exposure, free - txFee - p.minCashReserve);
+        let room = p.maxExposureSol - exposure;
+        if (sleeve === 'moon') room = Math.min(room, p.moonMaxExposureSol - exposureMoon);
+        let amount = Math.min(capSol, want, room, free - txFee - p.minCashReserve);
         if (amount < p.minBuySol) return null;
         const lamports = BigInt(Math.floor(amount * LAMPORTS));
         free -= amount + txFee;
         exposure += amount;
+        if (sleeve === 'moon') exposureMoon += amount;
         return lamports;
       };
 
-      // ---- adds: climb the staircase, into confirmed strength only
+      // ---- adds: climb the staircase, into confirmed strength only. Each
+      // sleeve pyramids by its own rules: the consistent sleeve needs the
+      // EMAs still bullish; the moon sleeve only needs the runner to still
+      // be running (value up a lot, price stepping, flow positive).
       for (const [mint, h] of held) {
         if (orders.length >= cap) break;
-        if (h.exiting || !h.filled || h.adds >= p.maxAdds) continue;
-        if (now - h.firstBuySlot < p.addDelay) continue;
+        const ap = h.sleeve === 'moon'
+          ? { maxAdds: p.moonMaxAdds, addDelay: p.moonAddDelay, addPriceStep: p.moonAddPriceStep, addValueUp: p.moonAddValueUp, addSol: p.moonAddSol, maxStakeSol: p.moonMaxStakeSol, flowWindow: p.moonWindow, needEma: false }
+          : { maxAdds: p.maxAdds, addDelay: p.addDelay, addPriceStep: p.addPriceStep, addValueUp: p.addValueUp, addSol: p.addSol, maxStakeSol: p.maxStakeSol, flowWindow: p.window, needEma: p.useEma };
+        if (h.exiting || !h.filled || h.adds >= ap.maxAdds) continue;
+        if (now - h.firstBuySlot < ap.addDelay) continue;
         if (pendingByMint.has(mint)) continue;
         const pos = state.positions.get(mint);
         if (pos === undefined) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
         const cost = Number(pos.cost_lamports) / LAMPORTS;
-        if (cost >= p.maxStakeSol - p.minBuySol) continue;
+        if (cost >= ap.maxStakeSol - p.minBuySol) continue;
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        if (price < h.lastBuyPrice * (1 + p.addPriceStep)) continue;
-        if (h.lastValue < cost * (1 + p.addValueUp)) continue;
+        if (price < h.lastBuyPrice * (1 + ap.addPriceStep)) continue;
+        if (h.lastValue < cost * (1 + ap.addValueUp)) continue;
         const t = tapeOf(mint);
-        if (p.useEma && !emaBullish(t, price)) continue;
-        if (flow(t, now, p.window) < 0) continue;
-        const lamports = sizeBuy(mint, Math.min(p.addSol, p.maxStakeSol - cost));
+        if (ap.needEma && !emaBullish(t, price)) continue;
+        if (flow(t, now, ap.flowWindow) < 0) continue;
+        const lamports = sizeBuy(mint, Math.min(ap.addSol, ap.maxStakeSol - cost), h.sleeve);
         if (lamports === null) continue;
         orders.push({ side: 'buy', client_id: cid('a'), mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
         h.adds++;
@@ -579,7 +805,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       // ---- entries: only curves that traded in this batch can be fresh signals
       let mainOpen = 0;
-      for (const mint of held.keys()) if (state.positions.has(mint) || pendingByMint.get(mint)?.buy) mainOpen++;
+      for (const mint of held.keys()) if (held.get(mint)!.sleeve === 'main' && (state.positions.has(mint) || pendingByMint.get(mint)?.buy)) mainOpen++;
       for (const mint of traded) {
         if (orders.length >= cap) break;
         if (drawdown >= p.killDd) break;
@@ -592,21 +818,51 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
         const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
         if (!entrySignal(t, now, rqSol)) continue;
-        const lamports = sizeBuy(mint, p.initialSol);
+        const lamports = sizeBuy(mint, p.initialSol, 'main');
         if (lamports === null) continue;
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         const id = cid('m');
         orders.push({ side: 'buy', client_id: id, mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
-        pendingMainBuys.set(id, { mint, amount: lamports, slot: now, price });
-        held.set(mint, { opened: now, firstBuySlot: now, lastBuyPrice: price, adds: 0, peakValue: 0, lastValue: 0, exiting: false, filled: false });
+        pendingFirstBuys.set(id, { mint, amount: lamports, slot: now, price, sleeve: 'main' });
+        held.set(mint, { sleeve: 'main', opened: now, firstBuySlot: now, lastBuyPrice: price, adds: 0, peakValue: 0, lastValue: 0, exiting: false, filled: false });
         t.entries++;
         mainOpen++;
       }
 
-      // ---- retries: a main first buy whose fill came back failed gets
-      // re-sent while the coin is still warm (bounded attempts, bounded
-      // window, never below 98% of the first decision price). A failed buy
-      // otherwise loses the whole position to a 2% transaction failure.
+      // ---- moon entries: underrated young curves, the risk sleeve. Its own
+      // slot budget (moonMaxOpen) and its own, looser kill switch; a coin
+      // either sleeve already holds is never doubled up.
+      let moonOpen = 0;
+      for (const mint of held.keys()) if (held.get(mint)!.sleeve === 'moon' && (state.positions.has(mint) || pendingByMint.get(mint)?.buy)) moonOpen++;
+      for (const mint of traded) {
+        if (orders.length >= cap) break;
+        if (drawdown >= p.moonKillDd) break;
+        if (moonOpen >= p.moonMaxOpen) break;
+        if (state.committedPositionCount() >= state.hello.caps.max_open_positions) break;
+        if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint)) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        const t = tapes.get(mint)!;
+        if (t.moonEntries >= p.moonMaxEntries || now - t.lastExit < p.moonCooldown) continue;
+        const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
+        if (!moonSignal(t, now, rqSol)) continue;
+        const lamports = sizeBuy(mint, p.moonInitialSol, 'moon');
+        if (lamports === null) continue;
+        const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+        const id = cid('u');
+        orders.push({ side: 'buy', client_id: id, mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
+        pendingFirstBuys.set(id, { mint, amount: lamports, slot: now, price, sleeve: 'moon' });
+        held.set(mint, { sleeve: 'moon', opened: now, firstBuySlot: now, lastBuyPrice: price, adds: 0, peakValue: 0, lastValue: 0, exiting: false, filled: false });
+        t.moonEntries++;
+        moonOpen++;
+      }
+
+      // ---- retries: a first buy (either sleeve) whose fill came back
+      // failed gets re-sent while the coin is still warm (bounded attempts,
+      // bounded window, never below 98% of the first decision price). A
+      // failed buy otherwise loses the whole position to a 2% transaction
+      // failure — and a moon runner lost to a failed fill is the most
+      // expensive loss this bot can take, so the moon sleeve retries too.
       for (const [mint, rt] of retries) {
         if (orders.length >= cap) break;
         if (rt.attempts >= p.maxBuyRetries || now - rt.firstSlot > p.retryWindow) {
@@ -623,13 +879,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (price < rt.price * p.retryMinPrice) continue;
         const t = tapes.get(mint);
         if (t !== undefined && flow(t, now, p.window) < -1) continue;
-        const lamports = sizeBuy(mint, Number(rt.amount) / LAMPORTS);
+        const lamports = sizeBuy(mint, Number(rt.amount) / LAMPORTS, rt.sleeve);
         if (lamports === null) continue;
-        const id = cid('m');
+        const id = cid(rt.sleeve === 'moon' ? 'u' : 'm');
         orders.push({ side: 'buy', client_id: id, mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
-        pendingMainBuys.set(id, { mint, amount: lamports, slot: now, price });
-        held.set(mint, { opened: now, firstBuySlot: now, lastBuyPrice: price, adds: 0, peakValue: 0, lastValue: 0, exiting: false, filled: false });
-        if (t !== undefined) t.entries++;
+        pendingFirstBuys.set(id, { mint, amount: lamports, slot: now, price, sleeve: rt.sleeve });
+        held.set(mint, { sleeve: rt.sleeve, opened: now, firstBuySlot: now, lastBuyPrice: price, adds: 0, peakValue: 0, lastValue: 0, exiting: false, filled: false });
+        if (t !== undefined) {
+          if (rt.sleeve === 'moon') t.moonEntries++;
+          else t.entries++;
+        }
       }
 
       // ---- probe entries: paced by block time toward probeTarget counted coins.
@@ -654,7 +913,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             bestRq = rqSol;
           }
           if (best !== null) {
-            const lamports = sizeBuy(best, p.probeSol);
+            const lamports = sizeBuy(best, p.probeSol, 'probe');
             if (lamports !== null) {
               orders.push({ side: 'buy', client_id: cid('r'), mint: best, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
               probes.set(best, false);
