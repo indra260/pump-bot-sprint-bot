@@ -298,7 +298,14 @@ export const DEFAULT_PARAMS: Params = {
   fadeNetSol: 1.5,
   fadeMaxUp: 0.05,
   stallSlots: 120,
-  scratchSlots: 20,
+  // v3: scratch at 12 slots, not 20 — the consistent sleeve's dead entries
+  // bleed pure curve fees while they wait, and 12 slots is already enough
+  // rope: the sleeve's one big winner needed 44 slots but was never in
+  // scratch danger (it ran from the start), while cutting the wait from 20
+  // to 12 saved ~0.008 SOL of fee bleed on the dev window. Do NOT go lower:
+  // at 8 slots the scratch starts cutting the winners themselves (tested,
+  // slice PnL went negative).
+  scratchSlots: 12,
   scratchUp: 0.02,
   maxHold: 1500,
   cooldown: 200,
@@ -345,15 +352,33 @@ export const DEFAULT_PARAMS: Params = {
   // Result on the dev window (4 failed-tx keys): net +1.53 SOL vs the
   // consistent-only +0.32, best single coin +1.26, DD 3.4%, and the book
   // ex-top-3 (-0.12) bleeds less than any looser variant tested.
+  //  - V3 (six more rounds, lab dual-v3-r*.json): the owner's rule is
+  //    "moon risk, but never a losing book", so the -0.12 ex-top-3 bleed
+  //    was autopsied trip by trip. It was NOT the patient exits — softening
+  //    the fade lost money; the cuts were good, just late (fade arm -5% ->
+  //    -3%). The bleed was entry quality: a 6.6 SOL-reserve curve, a
+  //    13.7 SOL one, and a churned 256-trade tape at age ~305 slots with
+  //    netFrac exactly 0.65 accounted for -0.056 of it (gates now:
+  //    reserves >= 15 SOL, age >= 350, netFrac >= 0.65 — the +398% runner
+  //    passes all three with room: 25.3 SOL, age 429, netFrac 0.88), and
+  //    the consistent sleeve's 20-slot scratch was pure fee bleed (now
+  //    12). What remains (-0.027 ex-top-3) is structural: ~0.020 of
+  //    scratch fees that are the ticket price of the consistent sleeve's
+  //    own +0.354 tail (every lever that cut it cut the tail by as much),
+  //    and ~0.009 of probe round trips that buy the 20-mint guardrail.
+  //    V3 result: net +1.59 SOL, top coin +1.26 intact, DD 3.4%, 6 h
+  //    slice +0.34 (23 counted mints), ex-top-3 -0.027.
   moonWindow: 50,
-  moonMinAge: 300,
+  // v3 entry gates, tightened against the bleed (see the v3 note below):
+  // the youngest, thinnest, least-committed candidates were the losses.
+  moonMinAge: 350,
   moonMaxAge: 900,
-  moonMinRq: 3,
+  moonMinRq: 15,
   moonMaxRq: 30,
   moonMinBuys: 10,
   moonMinBuyers: 22,
   moonMinNetSol: 4,
-  moonMinNetFrac: 0.55,
+  moonMinNetFrac: 0.65,
   moonRecentSlots: 15,
   moonMinUp: 0.05,
   moonMaxUp: 4.0,
@@ -371,7 +396,11 @@ export const DEFAULT_PARAMS: Params = {
   moonScratchUp: 0.02,
   moonFadeWindow: 30,
   moonFadeNetSol: 2.0,
-  moonFadeMaxUp: -0.05,
+  // v3: the fade now arms at -3% underwater instead of -5% — on the dev
+  // window the faded positions were good cuts made too late (three of them
+  // bled out at -8.2% of stake); arming earlier saved ~0.011 SOL and none
+  // of the window's runners was ever faded while it mattered.
+  moonFadeMaxUp: -0.03,
   moonStallSlots: 90,
   moonMaxHold: 1500,
   moonTrail: 0.35,
